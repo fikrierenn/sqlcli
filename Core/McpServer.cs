@@ -198,7 +198,7 @@ public static class McpServer
     private static JsonArray ToolList() => AddSemaTools(new(
         Tool("sql_query",
             "Run ONE read-only SQL statement (SELECT or WITH…SELECT). Anything else (INSERT/UPDATE/DELETE/EXEC/DDL, multiple statements, SELECT…INTO) is rejected. " +
-            "Rows are capped; use WHERE/aggregation. Returns {columns, rows, rowCount, truncated}.",
+            "Rows are capped; use WHERE/aggregation. Returns {columns, rows, rowCount, truncated, elapsedMs} (elapsedMs = client-side command execution + result read time in ms, connection open excluded).",
             Schema(new JsonObject
             {
                 ["sql"] = Property("string", "The SELECT statement."),
@@ -362,22 +362,25 @@ public static class McpServer
     private static async Task<string> ExecuteAsync(
         ConnectionResolver.ResolvedConnection r, string sql, int maxRows, int timeout)
     {
-        var (columns, rows, truncated) = await RunRawAsync(r, sql, maxRows, timeout);
-        return Serialize(columns, rows, truncated);
+        var (columns, rows, truncated, elapsedMs) = await RunRawAsync(r, sql, maxRows, timeout);
+        return Serialize(columns, rows, truncated, elapsedMs: elapsedMs);
     }
 
     // Ham sonuç: transaction + ROLLBACK + satır tavanı. Hem JSON çıktısı hem dışa aktarma kullanır.
-    private static async Task<(List<string> Columns, List<object?[]> Rows, bool Truncated)> RunRawAsync(
+    // ElapsedMs: istemci duvar saati; bağlantı açma ve transaction başlatma HARİÇ, komut çalıştırma + sonuç okuma DAHİL.
+    private static async Task<(List<string> Columns, List<object?[]> Rows, bool Truncated, long ElapsedMs)> RunRawAsync(
         ConnectionResolver.ResolvedConnection r, string sql, int maxRows, int timeout)
     {
         var columns = new List<string>();
         var rows = new List<object?[]>();
         bool truncated = false;
+        long elapsedMs;
 
         await using var conn = await ConnectionResolver.OpenAsync(r.ConnectionString);
         await using var tx = await conn.BeginTransactionAsync();
         try
         {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
             await using var cmd = conn.CreateCommand();
             cmd.Transaction = tx;
             cmd.CommandText = sql;
@@ -391,13 +394,14 @@ public static class McpServer
                 reader.GetValues(s!);
                 rows.Add(s.Select(x => x is DBNull ? null : x).ToArray());
             }
+            elapsedMs = sw.ElapsedMilliseconds; // okuma bitti; ROLLBACK ve reader dispose süreye girmez
         }
         finally
         {
             try { await tx.RollbackAsync(); } catch { /* bağlantı zaten kopmuş olabilir */ }
         }
 
-        return (columns, rows, truncated);
+        return (columns, rows, truncated, elapsedMs);
     }
 
     // ── Dışa aktarma ─────────────────────────────────────────────────────
@@ -425,7 +429,7 @@ public static class McpServer
         var rejection = SqlGuard.Check(sql, true);
         if (rejection != null) throw new InvalidOperationException(rejection);
         var r = GetConnection();
-        var (columns, rows, truncated) = await RunRawAsync(
+        var (columns, rows, truncated, elapsedMs) = await RunRawAsync(
             r, CappedSql(r.Dialect, sql, maxRows), maxRows, MaxTimeoutSeconds);
         ConfigStore.AppendHistory(sql, $"mcp:export_query:{r.ProfileName}");
 
@@ -449,7 +453,7 @@ public static class McpServer
 
         return JsonSerializer.Serialize(new
         {
-            path = path, format = format, rowCount = rows.Count, truncated = truncated,
+            path = path, format = format, rowCount = rows.Count, truncated = truncated, elapsedMs = elapsedMs,
             note = truncated ? "Satır tavanına takıldı; WHERE/TOP ile daraltın veya max_rows artırın." : null,
         }, JsonOptions);
     }
@@ -477,7 +481,7 @@ public static class McpServer
         }, JsonOptions);
     }
 
-    private static string Serialize(List<string> columns, List<object?[]> rows, bool truncated, bool uncapped = false)
+    public static string Serialize(List<string> columns, List<object?[]> rows, bool truncated, bool uncapped = false, long? elapsedMs = null)
     {
         string Build(int rowCount, bool isTruncated)
         {
@@ -496,6 +500,7 @@ public static class McpServer
                 w.WriteEndArray();
                 w.WriteNumber("rowCount", rowCount);
                 w.WriteBoolean("truncated", isTruncated);
+                if (elapsedMs is long elapsed) w.WriteNumber("elapsedMs", elapsed); // eski istemciler bilinmeyen alanı yok sayar
                 if (isTruncated) w.WriteString("note", "Sonuç tavana takıldı: WHERE/GROUP BY/TOP ile daraltın.");
                 w.WriteEndObject();
             }
