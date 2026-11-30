@@ -143,7 +143,7 @@ Eski bir kopya çalışırsa `VersionGuard` kırmızı hata + güncelleme komutu
 
 ### Geliştirme (kaynaktan)
 ```bash
-cd C:/dev/sqlcli
+cd C:/dev/araclar/sqlcli
 dotnet run -- <komut> [args]          # doğrudan çalıştır
 # ya da yerel kur:
 dotnet pack -c Release -o ./nupkg
